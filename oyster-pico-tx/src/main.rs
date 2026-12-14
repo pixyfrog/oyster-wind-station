@@ -46,7 +46,14 @@ const DEBUG_USB: bool = false;
 const USE_PLL_CLOCK: bool = false;
 const SUB_SAMPLES_PER_WINDOW: u32 = 200; // shipping cadence: 600 s / 3 s (6 was the bench pair)
 const WINDOW_S: u16 = (SUB_SAMPLES_PER_WINDOW * 3) as u16; // 3s per sub_sample
-const K_CM_PER_PULSE: u32 = 33; // calibrate on site
+// K: wind run per pulse, in TENTHS of a centimetre — the unit is in the name
+// (the old name said centimetres while holding tenths, the two-scale trap).
+// This is a GEOMETRIC ESTIMATE, not a calibration: measured radius ~6.5 cm
+// (7 cm axis-to-cone-summit; the effective radius is to the cup's centre of
+// pressure, ~the midpoint of the cone's depth), assumed anomaly factor 2.5-3
+// (2.7 used), 20 pulses per revolution:
+//   2*pi * 6.5 cm * 2.7 / 20 = 5.5 cm/pulse  ->  55 tenths.
+const K_TENTHS_CM_PER_PULSE: u32 = 55;
 const LORA_SF: u8 = 9; // frozen range is 7 .. 9
 const LORA_MODEM_CONFIG2: u8 = (LORA_SF << 4 ) | 0x04;  //SF in bit 7..4, paylod CRC on
 // Flags byte (packet byte 3).
@@ -539,7 +546,7 @@ fn speed_cms(pulses: u32, window_ms: u32) -> u32 {
     if window_s == 0 {
         return 0;
     }
-    (pulses * K_CM_PER_PULSE) / (window_s * 10)
+    (pulses * K_TENTHS_CM_PER_PULSE) / (window_s * 10)
 }
 //One measurement window, hold the numbers has subsample arrives
 struct Window {
