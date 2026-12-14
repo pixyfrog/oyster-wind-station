@@ -8,6 +8,7 @@ target/
 Thumbs.db
 .env
 .env.local
+*.env
 *.log
 logs/
 *.bak

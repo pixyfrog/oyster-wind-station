@@ -13,6 +13,8 @@ pub const REG_FIFO_RX_CURRENT_ADDR: u8 = 0x10;
 pub const REG_IRQ_FLAGS_MASK: u8 = 0x11;
 pub const REG_IRQ_FLAGS: u8 = 0x12;
 pub const REG_RX_NB_BYTES: u8 = 0x13;
+pub const REG_PKT_SNR_VALUE: u8 = 0x19;
+pub const REG_PKT_RSSI_VALUE: u8 = 0x1A;
 pub const REG_MODEM_CONFIG1: u8 = 0x1D;
 pub const REG_MODEM_CONFIG2: u8 = 0x1E;
 pub const REG_PREAMBLE_MSB: u8 = 0x20;
@@ -124,7 +126,21 @@ impl Radio {
         }
         Ok(None)
     }
-        fn set_frequency_868(&mut self) -> Result<(), RadioError> {
+
+    // RSSI of the last received packet. The RFM95W at 868 MHz uses the HF
+    // port, so RSSI(dBm) = -157 + value.
+    pub fn read_pkt_rssi(&mut self) -> Result<i32, RadioError> {
+        let v = self.read_register(REG_PKT_RSSI_VALUE)?;
+        Ok(-157 + v as i32)
+    }
+
+    // SNR of the last received packet: signed, in 0.25 dB steps.
+    pub fn read_pkt_snr(&mut self) -> Result<i32, RadioError> {
+        let v = self.read_register(REG_PKT_SNR_VALUE)?;
+        Ok((v as i8) as i32 / 4)
+    }
+
+    fn set_frequency_868(&mut self) -> Result<(), RadioError> {
         let freq_hz: u64 = 868_000_000;
         let frf = (freq_hz * 524_288) / 32_000_000;
 

@@ -1,3 +1,4 @@
+mod cloud;
 mod packet;
 mod rfm95w;
 
@@ -22,8 +23,14 @@ async fn main() {
         packet: Arc::new(Mutex::new(None)),
     };
     
+    let cloud = cloud::Cloud::start_from_env();
+    if let Some(c) = &cloud {
+        cloud::spawn_forwarders(c.clone());
+    }
+
     let state_for_radio = state.clone();
-    std::thread::spawn(move || start_radio_rx_task(state_for_radio));
+    let cloud_for_radio = cloud.clone();
+    std::thread::spawn(move || start_radio_rx_task(state_for_radio, cloud_for_radio));
 
     let app = Router::new()
         .route("/", get(handler))
@@ -35,7 +42,7 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-fn start_radio_rx_task(state: AppState) {
+fn start_radio_rx_task(state: AppState, cloud: Option<Arc<cloud::Cloud>>) {
     match rfm95w::Radio::new_receiver() {
         Ok(mut radio) => {
             println!("Radio RX task started");
@@ -58,6 +65,19 @@ fn start_radio_rx_task(state: AppState) {
                                         (p.wind_gust as f32) / 10.0,
                                         (p.wind_lull as f32) / 10.0
                                     );
+                                    // Read the per-packet metrics now: these
+                                    // registers hold the last packet's values.
+                                    let rssi = radio.read_pkt_rssi().unwrap_or_else(|e| {
+                                        println!("RSSI read error: {:?}", e);
+                                        0
+                                    });
+                                    let snr = radio.read_pkt_snr().unwrap_or_else(|e| {
+                                        println!("SNR read error: {:?}", e);
+                                        0
+                                    });
+                                    if let Some(c) = &cloud {
+                                        c.enqueue(&p, rssi, snr);
+                                    }
                                     let mut shared = state.packet.lock().unwrap();
                                     *shared = Some(p);
                                 }

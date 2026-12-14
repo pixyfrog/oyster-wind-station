@@ -1,0 +1,16 @@
+[Unit]
+Description=Oyster Wind Station receiver
+After=network-online.target dev-spidev1.0.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/oyster-wind-station
+EnvironmentFile=/etc/oyster-rx.env
+ExecStart=/root/oyster-wind-station/target/release/lora_receiver
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
