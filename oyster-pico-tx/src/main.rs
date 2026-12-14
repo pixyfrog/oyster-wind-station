@@ -53,6 +53,7 @@ const LORA_MODEM_CONFIG2: u8 = (LORA_SF << 4 ) | 0x04;  //SF in bit 7..4, paylod
 const FLAG_SENSOR_OK: u8 = 1 << 0;         // bit0: anemometer line read high at least once
 const FLAG_BATT_LOW: u8 = 1 << 1;          // bit1: batt_mv below BATT_LOW_MV
 const FLAG_WINDOW_TRUNCATED: u8 = 1 << 2;  // bit2: transmitted before a full window
+const FLAG_NO_PULSE: u8 = 1 << 3;          // bit3: no pulses drained in this window
 // An 18650 still has useful capacity at 3.4 V, and a telemetry field on an
 // unattended station should warn early rather than report a health signal late.
 const BATT_LOW_MV: u16 = 3400;
@@ -237,6 +238,10 @@ fn main() -> ! {
     let mut window = Window::new();
     let mut sub_samples: u32 = 0;
     let mut sensor_seen_high = false;
+    // No-pulse latch for the window. A single pulse can round wind_avg to 0.0,
+    // so this is the only way to tell "genuinely calm" from "sensor silent".
+    // Latched from the count already drained by swap(0); no second counter.
+    let mut no_pulses_this_window = true;
     loop {
         if DEBUG_USB {
             if let (Some(dev), Some(ser)) = (usb_dev.as_mut(), serial.as_mut()) {
@@ -269,6 +274,9 @@ fn main() -> ! {
         }
         ALARM_FIRED.store(false, Ordering::Relaxed);
         let pulses = PULSE_COUNT.swap(0, Ordering::Relaxed);
+        if pulses != 0 {
+            no_pulses_this_window = false;
+        }
         if DEBUG_USB {
             if let Some(ser) = serial.as_mut() {
                 print_u16(ser, b"pulses=", pulses as u16);
@@ -322,6 +330,9 @@ fn main() -> ! {
             if sub_samples < SUB_SAMPLES_PER_WINDOW {
                 flags |= FLAG_WINDOW_TRUNCATED;
             }
+            if no_pulses_this_window {
+                flags |= FLAG_NO_PULSE;
+            }
             if DEBUG_USB {
                 if let Some(ser) = serial.as_mut() {
                     print_u16(ser, b"flags=", flags as u16);
@@ -369,6 +380,7 @@ fn main() -> ! {
             window = Window::new();
             sub_samples = 0;
             sensor_seen_high = false;
+            no_pulses_this_window = true;
         }
     }
 }
@@ -638,7 +650,7 @@ fn build_packet(
     p[0] = 0xAA;            // magic
     p[1] = PACKET_VERSION;  // 0x02
     p[2] = 1;               // node id
-    p[3] = flags;           // bit0 sensor_ok, bit1 batt_low, bit2 window_truncated
+    p[3] = flags;           // bit0 sensor_ok, bit1 batt_low, bit2 window_truncated, bit3 no_pulse
     p[4] = (avg_01 >> 8) as u8; // wind_avg, big-endian
     p[5] = (avg_01 & 0xFF) as u8;
     p[6] = (gust_01 >> 8) as u8;
