@@ -5,8 +5,9 @@
 // is NOT modelled). Each part is a small skeleton: two transverse ribs (hoops)
 // joined by partial outer-shell arcs, plus one station-specific feature. The
 // arcs give real FDM surface instead of thin rods. The parts are printed
-// separately and glued into a chain; only the counterpoise carrier has a full
-// shell, which receives the brass/copper tube.
+// separately and glued into a chain; the battery cradle swaps its thin ring
+// hoops for solid end discs and the counterpoise carrier has a full shell,
+// which receives the brass/copper tube.
 //
 //   openscad -D part=0 -o /tmp/all.stl          oyster-chassis.scad  // assembled
 //   openscad -D part=1 -o /tmp/battery.stl      oyster-chassis.scad  // battery cradle
@@ -77,9 +78,15 @@ guide_clear     = 10.0; // design: guide/fin end offset from a part end (entry c
 // --- Battery cradle feature (design) ---
 // The part receives a rectangular (purchased) cradle, stuck on a flat table.
 battery_table_w = 18.0;  // design: flat table width (x)
-battery_table_y = -8.5;  // design: table inner face (cradle bonds here)
+battery_table_y = -9.25; // design: table inner face (cradle bonds here; lowered 0.75 to centre the cell)
 battery_table_t = 2.5;   // design: table thickness
-battery_hoop_gap = 76.0; // design: clear axial gap between the two hoops (case is 75.8 long)
+battery_hoop_gap = 76.0; // design: clear axial gap between the two end caps (case is 75.8 long)
+
+// The battery part ends are solid, filled partial discs (not thin rings): the
+// rings cracked and fully enclosed the bore, which fouled wire routing. Each
+// cap is a chord-cut major segment (flat face up) so the arc grips >half the
+// bore and captures the part, while the open top stays clear for cables.
+battery_cap_sweep = 210.0;  // design: battery end-disc arc sweep (>180 to grip the bore)
 
 // --- Pico bay feature (design) ---
 pico_deck_t = 2.0;   // design: deck thickness
@@ -159,6 +166,8 @@ echo(str("part lengths    = battery ", battery_part_l, ", pico ", pico_part_l,
          ", counterpoise ", cp_part_l, ", radio ", radio_part_l,
          ", antenna ", antenna_part_l));
 echo(str("shell arcs      = ", arc_a_sweep, " deg top / ", arc_b_sweep, " deg bottom"));
+echo(str("battery caps    = ", battery_cap_sweep, " deg solid end discs, flat face up"));
+echo(str("battery table   = inner face y = ", battery_table_y, " mm (cradle bonds here)"));
 echo(str("crenel keys     = 3 teeth, ", key_tooth_deg, " deg tooth / ", key_notch_deg,
          " deg notch, ", key_h, " mm deep, ", 2 * key_clear_deg,
          " deg + ", key_axial_clear, " mm clearance"));
@@ -191,14 +200,14 @@ module key_teeth(z0, z1, angles, sweep) {
 // neighbour's teeth clear the arcs as well as the hoop. key_bottom/key_top
 // false leaves a free (plain) end for the outermost parts. Tooth tips are left
 // flat: on the bottom end that is the first layer, so it wants full surface.
-module apply_keys(L, key_bottom = true, key_top = true) {
+module apply_keys(L, key_bottom = true, key_top = true, teeth_top = top_teeth) {
     difference() {
         union() {
             children();
             if (key_bottom)
                 key_teeth(-key_h, 0.5, bottom_teeth, key_tooth_deg);
             if (key_top)
-                key_teeth(L - 0.5, L + key_h, top_teeth, key_tooth_deg);
+                key_teeth(L - 0.5, L + key_h, teeth_top, key_tooth_deg);
         }
         // bottom notches receive the part below's upward teeth
         if (key_bottom)
@@ -232,6 +241,23 @@ module arc_wall(center, sweep, z0, z1) {
         }
 }
 
+// A solid, filled partial end disc (not a ring): a chord-cut major segment.
+// `sweep` is the arc the material wraps (>180 so the bore captures it); the
+// flat face is a horizontal chord above the centre, so the open side faces up.
+// Used for the battery cradle ends, whose thin ring hoops cracked and, being
+// closed circles, got in the way of cable routing.
+module disc_cap(z, sweep) {
+    r = collar_od / 2;
+    c = -r * cos(sweep / 2); // chord height: 0 at 180 deg, rising as sweep grows
+    translate([0, 0, z])
+        intersection() {
+            cylinder(d = collar_od, h = collar_h);
+            // everything at or below the chord y = c
+            translate([-collar_od, c - 2 * collar_od, -0.1])
+                cube([2 * collar_od, 2 * collar_od, collar_h + 0.2]);
+        }
+}
+
 // The two longitudinal arcs: 90 degrees on one side, 45 on the opposite side.
 // big_center sets which side carries the 90 degree arc (90 = top, 270 = bottom).
 module shell_arcs(z0, z1, big_center = arc_a_center) {
@@ -258,22 +284,29 @@ module wire_guide(z0, z1) {
 
 // ---------------------------------------------------------------------------
 // Station 1: battery cradle carrier
-// Two hoops + partial arcs (90 degree arc at the bottom) + a flat table on the
-// 90 degree arc. A rectangular 18650 cradle is stuck to the table with
-// double-sided adhesive.
+// Two SOLID end caps (chord-cut major-segment discs, flat face up) + a partial
+// arc (90 degree arc at the bottom) + a flat table on the 90 degree arc. A
+// rectangular 18650 cradle is stuck to the table with double-sided adhesive.
+// The end caps replaced thin ring hoops, which cracked and closed off the bore.
 // ---------------------------------------------------------------------------
 module battery_cradle() {
     L  = battery_part_l;
     tw = battery_table_w;
     ty = battery_table_y;          // inner (bonding) face
     tt = battery_table_t;
-    apply_keys(L, key_bottom = false, key_top = true) { // bottom end is free
-        hoop(0);
-        hoop(L - collar_h);
+    // The 90 deg tooth would sit in the open top of both caps, so it is dropped;
+    // the 210/330 teeth still key the part against the Pico bay above.
+    apply_keys(L, key_bottom = false, key_top = true, teeth_top = [210, 330]) { // bottom end is free
+        disc_cap(0, battery_cap_sweep);             // solid end cap, not a ring
+        disc_cap(L - collar_h, battery_cap_sweep);  // solid end cap, not a ring
         arc_wall(270, arc_a_sweep, 0, L); // 90 degree arc on the bottom only
-        // flat table on the 90 degree arc (vertical plate -> prints as a wall)
-        translate([-tw / 2, ty - tt, 0])
-            cube([tw, tt, L]);
+        // flat table on the 90 degree arc (vertical plate -> prints as a wall),
+        // clipped to the collar so its lowered corners stay inside the OD
+        intersection() {
+            translate([-tw / 2, ty - tt, 0])
+                cube([tw, tt, L]);
+            cylinder(d = collar_od, h = L);
+        }
     }
 }
 
