@@ -3,8 +3,10 @@
 //
 // Design notes:
 // - The spool is a plain file, so a restart (including one mid-drain) simply
-//   re-reads it. Posting is idempotent on (node_id, seq), so a re-post after a
-//   failed truncation is harmless.
+//   re-reads it. The emitter's redundant second copy is dropped here, before it
+//   is spooled, so the archive receives one row per window; posting is idempotent
+//   on (node_id, received_ts, seq), which a retry survives and which a restarted
+//   emitter — whose `seq` resets — still lands past, since its `received_ts` is new.
 // - curl is used for HTTPS so the release build adds no Rust dependency on the
 //   small Pi. The token is read once from the environment, written once to a
 //   mode-600 header file, and never logged or inherited by the child process.
@@ -35,6 +37,10 @@ struct Stats {
     last_rssi: Option<i32>,
     last_snr: Option<i32>,
     packets_since_last: u64,
+    // The previous spooled packet's sequence and when it arrived, so the
+    // emitter's redundant second copy can be dropped here (see `is_redundant`).
+    last_seq: Option<u16>,
+    last_seq_at: Option<Instant>,
 }
 
 pub struct Cloud {
@@ -43,6 +49,7 @@ pub struct Cloud {
     body_path: PathBuf,
     response_path: PathBuf,
     started: Instant,
+    calib_tag: String,
     file_lock: Mutex<()>,
     http_lock: Mutex<()>,
     stats: Mutex<Stats>,
@@ -66,6 +73,18 @@ impl Cloud {
                 return None;
             }
         };
+
+        // Which K produced the wind speeds in these rows. It rides in every
+        // spooled row because `wind_avg` arrives already scaled by the emitter,
+        // so once K changes the archive holds two scales and nothing else records
+        // it. Bump CALIB_TAG in /etc/oyster-rx.env when the emitter is reflashed.
+        // Unset stays "unknown" rather than guessing, so a mislabel is visible.
+        let calib_tag = std::env::var("CALIB_TAG")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        println!("CLOUD: calib_tag = {}", calib_tag);
 
         if let Err(e) = ensure_dir(SPOOL_DIR, 0o700).and_then(|_| ensure_dir(RUN_DIR, 0o700)) {
             println!("CLOUD: cannot create working directories: {}", e);
@@ -105,6 +124,7 @@ impl Cloud {
             body_path: PathBuf::from(BODY_PATH),
             response_path: PathBuf::from(RESPONSE_PATH),
             started: Instant::now(),
+            calib_tag,
             file_lock: Mutex::new(()),
             http_lock: Mutex::new(()),
             stats: Mutex::new(Stats {
@@ -112,14 +132,35 @@ impl Cloud {
                 last_rssi: None,
                 last_snr: None,
                 packets_since_last: 0,
+                last_seq: None,
+                last_seq_at: None,
             }),
         }))
     }
 
     /// Append one decoded packet to the spool and update the heartbeat stats.
     pub fn enqueue(&self, p: &WindPacketV2, rssi: i32, snr: i32) {
+        let now = Instant::now();
+
+        // Drop the emitter's redundant second copy before it reaches the archive.
+        // The two copies arrive ~1 s apart with the same `seq`; a genuine next
+        // window is 600 s away, so a repeat inside the guard is the copy and never
+        // a restarted emitter (which resets `seq`). The copy is still logged, so
+        // per-copy link visibility lives on the receiver instead of in history.
+        {
+            let s = self.stats.lock().unwrap();
+            if is_redundant(s.last_seq, s.last_seq_at, p.sequence, now) {
+                println!(
+                    "CLOUD: seq {} is the redundant copy (rssi {} snr {}), not spooled",
+                    p.sequence, rssi, snr
+                );
+                return;
+            }
+        }
+
         let received_at = utc_now_iso8601();
-        let line = row_json(p, rssi, snr, &received_at);
+        let received_ts = utc_now_epoch();
+        let line = row_json(p, rssi, snr, &received_at, received_ts, &self.calib_tag);
 
         {
             let _guard = self.file_lock.lock().unwrap();
@@ -129,11 +170,31 @@ impl Cloud {
             }
         }
 
+        // Only record the seq once the row is safely spooled, so a failed append
+        // does not make the following copy look redundant.
         let mut s = self.stats.lock().unwrap();
-        s.last_packet_at = Some(Instant::now());
+        s.last_seq = Some(p.sequence);
+        s.last_seq_at = Some(now);
+        s.last_packet_at = Some(now);
         s.last_rssi = Some(rssi);
         s.last_snr = Some(snr);
         s.packets_since_last += 1;
+    }
+}
+
+const REDUNDANT_WINDOW: Duration = Duration::from_secs(60);
+
+// True when this packet is the emitter's redundant second copy: the same `seq`
+// as the previous spooled packet, arriving within the guard. A genuine next
+// window is 600 s away, so a restarted emitter — which resets `seq`, possibly
+// even to the previous value — can never land inside the guard, and its first
+// window is always spooled.
+fn is_redundant(prev_seq: Option<u16>, prev_at: Option<Instant>, seq: u16, now: Instant) -> bool {
+    match (prev_seq, prev_at) {
+        (Some(prev), Some(at)) => {
+            prev == seq && now.saturating_duration_since(at) < REDUNDANT_WINDOW
+        }
+        _ => false,
     }
 }
 
@@ -198,7 +259,16 @@ impl Cloud {
                         ),
                     }
                 }
-                println!("CLOUD: posted {} row(s), accepted={}", take, r.accepted);
+                if r.accepted < take as i64 {
+                    println!(
+                        "CLOUD: WARNING posted {} row(s) but only {} accepted - {} not archived (check the Worker and the readings schema)",
+                        take,
+                        r.accepted,
+                        take as i64 - r.accepted
+                    );
+                } else {
+                    println!("CLOUD: posted {} row(s), accepted={}", take, r.accepted);
+                }
             }
             Ok(r) => println!(
                 "CLOUD: /ingest returned HTTP {} ({}), keeping {} row(s) spooled",
@@ -328,12 +398,21 @@ fn parse_accepted(body: &str) -> Option<i64> {
     num.parse().ok()
 }
 
-fn row_json(p: &WindPacketV2, rssi: i32, snr: i32, received_at: &str) -> String {
+fn row_json(
+    p: &WindPacketV2,
+    rssi: i32,
+    snr: i32,
+    received_at: &str,
+    received_ts: i64,
+    calib_tag: &str,
+) -> String {
     format!(
-        "{{\"node_id\":{},\"seq\":{},\"received_at\":\"{}\",\"window_s\":{},\"n_sub\":{},\"wind_avg\":{},\"wind_gust\":{},\"wind_lull\":{},\"batt_mv\":{},\"flags\":{},\"rssi\":{},\"snr\":{}}}",
+        "{{\"node_id\":{},\"seq\":{},\"received_ts\":{},\"received_at\":\"{}\",\"calib_tag\":\"{}\",\"window_s\":{},\"n_sub\":{},\"wind_avg\":{},\"wind_gust\":{},\"wind_lull\":{},\"batt_mv\":{},\"flags\":{},\"rssi\":{},\"snr\":{}}}",
         p.node_id,
         p.sequence,
+        received_ts,
         received_at,
+        calib_tag,
         p.window_s,
         p.n_sub,
         p.wind_avg,
@@ -367,11 +446,15 @@ fn json_opt(v: Option<i64>) -> String {
     v.map(|n| n.to_string()).unwrap_or_else(|| "null".to_string())
 }
 
-fn utc_now_iso8601() -> String {
-    let secs = SystemTime::now()
+fn utc_now_epoch() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
+        .unwrap_or(0) as i64
+}
+
+fn utc_now_iso8601() -> String {
+    let secs = utc_now_epoch();
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
@@ -464,4 +547,44 @@ fn rewrite_spool(path: &Path, remaining: &str) -> std::io::Result<()> {
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redundant_only_for_same_seq_within_the_guard() {
+        let t0 = Instant::now();
+        // The first packet of a run: nothing to compare against.
+        assert!(!is_redundant(None, None, 7, t0));
+        // The emitter's second copy: same seq, one second later.
+        assert!(is_redundant(
+            Some(7),
+            Some(t0),
+            7,
+            t0 + Duration::from_secs(1)
+        ));
+        // A genuine next window: a different seq.
+        assert!(!is_redundant(
+            Some(7),
+            Some(t0),
+            8,
+            t0 + Duration::from_secs(1)
+        ));
+        // A restart resets seq: seq 0 after seq 0, but days later, so it lands.
+        assert!(!is_redundant(
+            Some(0),
+            Some(t0),
+            0,
+            t0 + Duration::from_secs(86_400)
+        ));
+        // Same seq beyond the guard is a new run, not a copy.
+        assert!(!is_redundant(
+            Some(7),
+            Some(t0),
+            7,
+            t0 + Duration::from_secs(120)
+        ));
+    }
 }
