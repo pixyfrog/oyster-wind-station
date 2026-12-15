@@ -61,6 +61,20 @@ const FLAG_SENSOR_OK: u8 = 1 << 0;         // bit0: anemometer line read high at
 const FLAG_BATT_LOW: u8 = 1 << 1;          // bit1: batt_mv below BATT_LOW_MV
 const FLAG_WINDOW_TRUNCATED: u8 = 1 << 2;  // bit2: transmitted before a full window
 const FLAG_NO_PULSE: u8 = 1 << 3;          // bit3: no pulses drained in this window
+// Bits 4..7 are free. They carry why the *previous* boot ended, latched once at
+// boot from CHIP_RESET and the watchdog REASON register. The receiver persists
+// `flags` verbatim into the spool/archive, so this reaches /readings and /latest
+// with no change to the radio, the packet length or the receiver.
+const FLAG_RESET_POR: u8 = 1 << 4;         // bit4: last reset was power-on / brown-out
+const FLAG_RESET_RUN: u8 = 1 << 5;         // bit5: last reset was the RUN pin
+const FLAG_RESET_PSM: u8 = 1 << 6;         // bit6: last reset was a debugger psm_restart
+const FLAG_RESET_WDT: u8 = 1 << 7;         // bit7: watchdog logged a reset reason
+// The watchdog self-recovers a hung main loop — the failure mode this station has
+// actually met (an unbounded wait once hung it permanently) — and reports it: a
+// watchdog reset sets WATCHDOG.REASON, which the boot bits above carry into the
+// packet. The period must outlast the longest gap between feeds: a 3 s alarm wait
+// plus the ~2 s redundant-send close. The HAL caps it at ~8.39 s.
+const WDT_PERIOD_US: u32 = 8_000_000;
 // An 18650 still has useful capacity at 3.4 V, and a telemetry field on an
 // unattended station should warn early rather than report a health signal late.
 const BATT_LOW_MV: u16 = 3400;
@@ -108,7 +122,25 @@ static ALARM_FIRED: AtomicBool = AtomicBool::new(false);
 fn main() -> ! {
     let mut pac = pac::Peripherals::take().unwrap();
     let core = pac::CorePeripherals::take().unwrap();
-    
+
+    // ---- Why did we just boot? (read before anything can clear it) ----
+    // CHIP_RESET latches the cause of the last chip reset:
+    //   bit 8  had_por          power-on reset OR brown-out detection
+    //   bit 16 had_run          reset from the RUN pin (external)
+    //   bit 20 had_psm_restart  reset from the debug port
+    // It cannot separate power-on from brown-out, and it has no watchdog bit, so
+    // also read the watchdog's own REASON (bit0 timer expiry, bit1 forced).
+    let chip_reset_bits = pac.VREG_AND_CHIP_RESET.chip_reset().read().bits();
+    let watchdog_reason_bits = pac.WATCHDOG.reason().read().bits();
+    let reset_flags: u8 = {
+        let mut f = 0u8;
+        if chip_reset_bits & (1 << 8) != 0 { f |= FLAG_RESET_POR; }
+        if chip_reset_bits & (1 << 16) != 0 { f |= FLAG_RESET_RUN; }
+        if chip_reset_bits & (1 << 20) != 0 { f |= FLAG_RESET_PSM; }
+        if watchdog_reason_bits != 0 { f |= FLAG_RESET_WDT; }
+        f
+    };
+
     let mut watchdog = Watchdog::new(pac.WATCHDOG);
     // Bench build: full clock tree, because USB needs PLL_USB at 48 MHz.
     // Field build: crystal only, no PLLs — they are the dominant current cost
@@ -166,6 +198,12 @@ fn main() -> ! {
         gate.set_sys_pads(true);
         clocks.configure_sleep_enable(gate);
     }
+
+    // Arm the watchdog now that its tick (clk_ref, on the crystal) is running.
+    // Every long wait in this file is bounded and the loop feeds it each pass, so
+    // a reset from here means the core genuinely stopped — worth reporting via
+    // the boot bits, not hidden.
+    watchdog.start(WDT_PERIOD_US.micros());
 
     let mut delay = cortex_m::delay::Delay::new(core.SYST, clocks.system_clock.freq().to_Hz());
 
@@ -233,6 +271,16 @@ fn main() -> ! {
             .build()
     });
 
+    // Bench build: print why we booted. The field build has no USB, so it rides
+    // in the free flags bits instead (see reset_flags above).
+    if DEBUG_USB {
+        if let Some(ser) = serial.as_mut() {
+            print_hex32(ser, b"chip_reset=", chip_reset_bits);
+            print_hex32(ser, b"wdt_reason=", watchdog_reason_bits);
+            print_u16(ser, b"reset_flags=", reset_flags as u16);
+        }
+    }
+
     // Reset pulse, then configure the radio for LoRa TX at 868 MHz.
     cs.set_high().unwrap();
     rst.set_low().unwrap();
@@ -250,6 +298,7 @@ fn main() -> ! {
     // Latched from the count already drained by swap(0); no second counter.
     let mut no_pulses_this_window = true;
     loop {
+        watchdog.feed();
         if DEBUG_USB {
             if let (Some(dev), Some(ser)) = (usb_dev.as_mut(), serial.as_mut()) {
                 dev.poll(&mut [ser]);
@@ -265,6 +314,7 @@ fn main() -> ! {
         });
         
         while !ALARM_FIRED.load(Ordering::Relaxed) {
+            watchdog.feed();
             // Latch "line read high" for the window: a fast wind can leave any
             // single sample low, so sample on every pass and OR the results.
             if anemometer_is_high() {
@@ -340,6 +390,8 @@ fn main() -> ! {
             if no_pulses_this_window {
                 flags |= FLAG_NO_PULSE;
             }
+            // Bits 4..7: why the previous boot ended, fixed for this whole run.
+            flags |= reset_flags;
             if DEBUG_USB {
                 if let Some(ser) = serial.as_mut() {
                     print_u16(ser, b"flags=", flags as u16);
@@ -702,5 +754,19 @@ fn print_u16(serial: &mut SerialPort<'_, bsp::hal::usb::UsbBus>, label: &[u8], m
     }
     write_all(serial, label);
     write_all(serial, &digits[i..]);
+    write_all(serial, b"\r\n");
+}
+
+// Fixed-width hex, because the reset-cause bits sit at 8/16/20/24 and a decimal
+// print would hide which bit is set.
+fn print_hex32(serial: &mut SerialPort<'_, bsp::hal::usb::UsbBus>, label: &[u8], v: u32) {
+    let mut buf = [b'0'; 8];
+    for i in 0..8 {
+        let nibble = ((v >> (i * 4)) & 0xF) as u8;
+        buf[7 - i] = if nibble < 10 { b'0' + nibble } else { b'a' + (nibble - 10) };
+    }
+    write_all(serial, label);
+    write_all(serial, b"0x");
+    write_all(serial, &buf);
     write_all(serial, b"\r\n");
 }
