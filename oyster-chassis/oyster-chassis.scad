@@ -15,6 +15,8 @@
 //   openscad -D part=3 -o /tmp/counterpoise.stl oyster-chassis.scad  // counterpoise
 //   openscad -D part=4 -o /tmp/radio.stl        oyster-chassis.scad  // radio mount
 //   openscad -D part=5 -o /tmp/antenna.stl      oyster-chassis.scad  // antenna guide
+//   openscad -D part=6 -o /tmp/battery2.stl     oyster-chassis.scad  // battery cradle, 2 cells
+//   openscad -D battery_cells=2 -D part=0       oyster-chassis.scad  // stacked for 2 cells
 
 $fn = 96; // modest tessellation for a 4 GB machine
 
@@ -22,6 +24,7 @@ $fn = 96; // modest tessellation for a 4 GB machine
 // and falls through to the default branch).
 //   0 = assembled   1 = battery cradle   2 = Pico bay
 //   3 = counterpoise carrier   4 = radio mount   5 = antenna guide
+//   6 = battery cradle holding 2 cells (separator disc between them)
 part = 0;
 
 // ---------------------------------------------------------------------------
@@ -80,12 +83,16 @@ guide_clear     = 10.0; // design: guide/fin end offset from a part end (entry c
 battery_table_w = 18.0;  // design: flat table width (x)
 battery_table_y = -9.25; // design: table inner face (cradle bonds here; lowered 0.75 to centre the cell)
 battery_table_t = 2.5;   // design: table thickness
-battery_hoop_gap = 76.0; // design: clear axial gap between the two end caps (case is 75.8 long)
+// The rechargeable cell is a bit larger than the conventional 18650 it replaced,
+// which pushes the end wall out: the clear space per cell is 76.8 mm (was 75.8).
+battery_cell_gap = 76.8; // design: clear axial gap per cell (rechargeable cell is 76.8 long)
+battery_cells    = 1;    // design: cells in the holder (1 = single, 2 = double)
 
 // The battery part ends are solid, filled partial discs (not thin rings): the
 // rings cracked and fully enclosed the bore, which fouled wire routing. Each
 // cap is a chord-cut major segment (flat face up) so the arc grips >half the
-// bore and captures the part, while the open top stays clear for cables.
+// bore and captures the part, while the open top stays clear for cables. The
+// double-cell holder puts the same disc between the two cells as a separator.
 battery_cap_sweep = 210.0;  // design: battery end-disc arc sweep (>180 to grip the bore)
 
 // --- Pico bay feature (design) ---
@@ -110,7 +117,7 @@ radiator_len   = 86.0;             // design: straight lambda/4 wire on axis
 clearance_min  = 50.0;             // design: minimum radiator clearance
 
 // --- Printed part lengths (stations, bottom to top) ---
-battery_part_l = battery_hoop_gap + 2 * collar_h; // 84  (station 1)
+battery_part_l = battery_cells * battery_cell_gap + (battery_cells + 1) * collar_h; // 1 cell = 84.8 (station 1)
 pico_part_l    = 66.0;                            // 66  (station 2)
 cp_part_l      = 90.0;                            // 90  (station 3)
 radio_part_l   = radio_l + 2 * radio_clear;       // 26  (station 4)
@@ -119,17 +126,18 @@ antenna_part_l = radiator_len;                    // 86  (station 5)
 // --- Station layout, bottom (z=0) to top (measured/derived stack-up) ---
 cap_h        = 20.0;                     // service cap + desiccant space
 cell_z0      = cap_h;                    // 20
-pico_z0      = cell_z0 + battery_part_l; // 104
-cp_z0        = pico_z0 + pico_part_l;    // 170
-radio_z0     = cp_z0 + cp_part_l;        // 260
-radiator_z0  = radio_z0 + radio_part_l;  // 286
-radiator_z1  = radiator_z0 + radiator_len; // 372
+pico_z0      = cell_z0 + battery_part_l; // 104.8 (1 cell)
+cp_z0        = pico_z0 + pico_part_l;    // 170.8
+radio_z0     = cp_z0 + cp_part_l;        // 260.8
+radiator_z0  = radio_z0 + radio_part_l;  // 286.8
+radiator_z1  = radiator_z0 + radiator_len; // 372.8
 headroom     = 20.0;                     // headroom to the sealed top
-total_l      = radiator_z1 + headroom;   // 392
+total_l      = radiator_z1 + headroom;   // 392.8 (1 cell)
 
 // --- Derived clearances: radiator start to the hottest conductors below it ---
-clearance_cell = radiator_z0 - (cell_z0 + battery_part_l); // 286 - 104 = 182
-clearance_pico = radiator_z0 - cp_z0;                      // 286 - 170 = 116
+// (both are independent of the cell count: they sit above the battery)
+clearance_cell = radiator_z0 - (cell_z0 + battery_part_l); // 286.8 - 104.8 = 182
+clearance_pico = radiator_z0 - cp_z0;                      // 286.8 - 170.8 = 116
 
 // ---------------------------------------------------------------------------
 // Assertions: encode the physical rules. Do not loosen to make a render pass.
@@ -166,6 +174,8 @@ echo(str("part lengths    = battery ", battery_part_l, ", pico ", pico_part_l,
          ", counterpoise ", cp_part_l, ", radio ", radio_part_l,
          ", antenna ", antenna_part_l));
 echo(str("shell arcs      = ", arc_a_sweep, " deg top / ", arc_b_sweep, " deg bottom"));
+echo(str("battery cells   = ", battery_cells, " x ", battery_cell_gap,
+         " mm space (", battery_cells + 1, " discs); part=6 renders 2 cells"));
 echo(str("battery caps    = ", battery_cap_sweep, " deg solid end discs, flat face up"));
 echo(str("battery table   = inner face y = ", battery_table_y, " mm (cradle bonds here)"));
 echo(str("crenel keys     = 3 teeth, ", key_tooth_deg, " deg tooth / ", key_notch_deg,
@@ -284,21 +294,25 @@ module wire_guide(z0, z1) {
 
 // ---------------------------------------------------------------------------
 // Station 1: battery cradle carrier
-// Two SOLID end caps (chord-cut major-segment discs, flat face up) + a partial
-// arc (90 degree arc at the bottom) + a flat table on the 90 degree arc. A
+// Solid end caps (chord-cut major-segment discs, flat face up) + a partial arc
+// (90 degree arc at the bottom) + a flat table on the 90 degree arc. A
 // rectangular 18650 cradle is stuck to the table with double-sided adhesive.
 // The end caps replaced thin ring hoops, which cracked and closed off the bore.
+// With n cells the same disc repeats as a separator between each pair of cells.
 // ---------------------------------------------------------------------------
-module battery_cradle() {
-    L  = battery_part_l;
-    tw = battery_table_w;
-    ty = battery_table_y;          // inner (bonding) face
-    tt = battery_table_t;
-    // The 90 deg tooth would sit in the open top of both caps, so it is dropped;
+module battery_cradle(n = battery_cells) {
+    g    = battery_cell_gap;
+    ch   = collar_h;
+    step = g + ch;               // axial pitch between disc inner faces
+    L    = n * g + (n + 1) * ch; // total length (n cells, n+1 discs)
+    tw   = battery_table_w;
+    ty   = battery_table_y;      // inner (bonding) face
+    tt   = battery_table_t;
+    // The 90 deg tooth would sit in the open top of the caps, so it is dropped;
     // the 210/330 teeth still key the part against the Pico bay above.
     apply_keys(L, key_bottom = false, key_top = true, teeth_top = [210, 330]) { // bottom end is free
-        disc_cap(0, battery_cap_sweep);             // solid end cap, not a ring
-        disc_cap(L - collar_h, battery_cap_sweep);  // solid end cap, not a ring
+        // end caps + one separator disc per interior gap (n + 1 discs in all)
+        for (i = [0 : n]) disc_cap(i * step, battery_cap_sweep);
         arc_wall(270, arc_a_sweep, 0, L); // 90 degree arc on the bottom only
         // flat table on the 90 degree arc (vertical plate -> prints as a wall),
         // clipped to the collar so its lowered corners stay inside the OD
@@ -433,4 +447,6 @@ if (part == 0) {
     radio_mount();
 } else if (part == 5) {
     antenna_guide();
+} else if (part == 6) {
+    battery_cradle(2); // double-cell battery holder (separator disc between cells)
 }
