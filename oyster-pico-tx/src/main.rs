@@ -54,7 +54,7 @@ const WINDOW_S: u16 = (SUB_SAMPLES_PER_WINDOW * 3) as u16; // 3s per sub_sample
 // (2.7 used), 20 pulses per revolution:
 //   2*pi * 6.5 cm * 2.7 / 20 = 5.5 cm/pulse  ->  55 tenths.
 const K_TENTHS_CM_PER_PULSE: u32 = 55;
-const LORA_SF: u8 = 9; // frozen range is 7 .. 9
+const LORA_SF: u8 = 12; // raised to 12 before the mast: insurance for a weak receiver
 const LORA_MODEM_CONFIG2: u8 = (LORA_SF << 4 ) | 0x04;  //SF in bit 7..4, paylod CRC on
 // Flags byte (packet byte 3).
 const FLAG_SENSOR_OK: u8 = 1 << 0;         // bit0: anemometer line read high at least once
@@ -407,8 +407,10 @@ fn main() -> ! {
                 flags,
             );
             radio_start_tx(&mut spi, &mut cs, &packet);
-            // Wait for TxDone in 10 ms slices (50 x 10 ms = the old 500 ms bound).
-            wait_bounded(&mut delay, &mut usb_dev, &mut serial, 500, 10, || {
+            // Wait for TxDone in 10 ms slices. At SF12 an 18-byte packet's airtime is
+            // ~1.4 s, so the bound is 2000 ms (200 x 10 ms) — still bounded, because an
+            // unbounded wait once hung this station.
+            wait_bounded(&mut delay, &mut usb_dev, &mut serial, 2000, 10, || {
                 read_register(&mut spi, &mut cs, REG_IRQ_FLAGS) & IRQ_TX_DONE != 0
             });
             radio_tx_finish(&mut spi, &mut cs);
@@ -424,7 +426,7 @@ fn main() -> ! {
             // USB-serviced wait, not a blocking delay.
             wait_bounded(&mut delay, &mut usb_dev, &mut serial, 1000, 50, || false);
             radio_start_tx(&mut spi, &mut cs, &packet);
-            wait_bounded(&mut delay, &mut usb_dev, &mut serial, 500, 10, || {
+            wait_bounded(&mut delay, &mut usb_dev, &mut serial, 2000, 10, || {
                 read_register(&mut spi, &mut cs, REG_IRQ_FLAGS) & IRQ_TX_DONE != 0
             });
             radio_tx_finish(&mut spi, &mut cs); // radio naps between windows
@@ -655,8 +657,8 @@ fn radio_init_tx(spi: &mut impl SpiBus<u8>, cs: &mut impl OutputPin) {
     write_register(spi, cs, REG_FRF_LSB, 0x00);
 
     write_register(spi, cs, REG_MODEM_CONFIG1, 0x72); // BW 125 kHz, CR 4/5, explicit header
-    write_register(spi, cs, REG_MODEM_CONFIG2, LORA_MODEM_CONFIG2); // SF9, payload CRC on
-    write_register(spi, cs, REG_MODEM_CONFIG3, 0x04); // AGC auto
+    write_register(spi, cs, REG_MODEM_CONFIG2, LORA_MODEM_CONFIG2); // SF12, payload CRC on
+    write_register(spi, cs, REG_MODEM_CONFIG3, 0x0C); // AGC auto + LowDataRateOptimize (SF11/12 at BW125)
     write_register(spi, cs, REG_PREAMBLE_MSB, 0x00);
     write_register(spi, cs, REG_PREAMBLE_LSB, 0x08);  // preamble = 8 symbols
     write_register(spi, cs, REG_SYNC_WORD, 0x12);
