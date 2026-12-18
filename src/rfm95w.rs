@@ -166,11 +166,12 @@ impl Radio {
         // Match the T-Beam: BW 125 kHz, CR 4/5, explicit header.
         self.write_register(REG_MODEM_CONFIG1, 0x72)?;
 
-        // SF7, normal packet mode, payload CRC on.
-        self.write_register(REG_MODEM_CONFIG2, 0x94)?;
+        // SF12, normal packet mode, payload CRC on.
+        self.write_register(REG_MODEM_CONFIG2, 0xC4)?;
 
-        // AGC auto on; low-data-rate optimize off for SF7/BW125.
-        self.write_register(REG_MODEM_CONFIG3, 0x04)?;
+        // AGC auto on, plus LowDataRateOptimize (bit 3): SF11/12 at BW125 need it for
+        // demodulation, not only for transmission, so the receiver must set it too.
+        self.write_register(REG_MODEM_CONFIG3, 0x0C)?;
 
         // Preamble length 8.
         self.write_register(REG_PREAMBLE_MSB, 0x00)?;
