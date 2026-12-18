@@ -68,6 +68,14 @@ impl Radio {
             return Err(RadioError::InvalidVersion);
         }
         radio.init_lora_868_rx()?;
+        // Read the modem config back so the actual bytes on the chip are visible at
+        // every start; the writes are the intent, this is the evidence.
+        let mc2 = radio.read_register(REG_MODEM_CONFIG2)?;
+        let mc3 = radio.read_register(REG_MODEM_CONFIG3)?;
+        println!(
+            "Radio modem readback: REG_MODEM_CONFIG2=0x{:02X} REG_MODEM_CONFIG3=0x{:02X}",
+            mc2, mc3
+        );
         Ok(radio)
     }
     pub fn read_register(&mut self, address: u8) -> Result<u8, RadioError> {
