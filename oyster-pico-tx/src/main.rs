@@ -44,6 +44,10 @@ const DEBUG_USB: bool = false;
 // true  = full clock tree (PLL_SYS 125 MHz + PLL_USB 48 MHz).
 // false = crystal only, no PLLs — they are the dominant current cost.
 const USE_PLL_CLOCK: bool = false;
+// true  = send each packet twice ~1 s apart (a single dropped frame then cannot
+//         lose the window). false = send once. Off by default: at SF12 the second
+//         send costs ~0.28 mA average, ~8-9 days of endurance on the 3500 mAh cell.
+const SEND_TWICE: bool = false;
 const SUB_SAMPLES_PER_WINDOW: u32 = 200; // shipping cadence: 600 s / 3 s (6 was the bench pair)
 const WINDOW_S: u16 = (SUB_SAMPLES_PER_WINDOW * 3) as u16; // 3s per sub_sample
 // K: wind run per pulse, in TENTHS of a centimetre — the unit is in the name
@@ -430,18 +434,22 @@ fn main() -> ! {
             }
 
             // Redundancy: resend the same packet with the same seq ~1 s later, so a
-            // single dropped frame does not lose the window. The gap is a bounded,
-            // USB-serviced wait, not a blocking delay.
-            wait_bounded(&mut delay, &mut usb_dev, &mut serial, 1000, 50, || false);
-            radio_start_tx(&mut spi, &mut cs, &packet);
-            wait_bounded(&mut delay, &mut usb_dev, &mut serial, 2000, 10, || {
-                read_register(&mut spi, &mut cs, REG_IRQ_FLAGS) & IRQ_TX_DONE != 0
-            });
-            radio_tx_finish(&mut spi, &mut cs); // radio naps between windows
+            // single dropped frame does not lose the window. Off by default: at SF12
+            // the second send costs ~0.28 mA average — about 8-9 days of endurance on
+            // the 3500 mAh cell — which the run judged too expensive. The gap is a
+            // bounded, USB-serviced wait, not a blocking delay.
+            if SEND_TWICE {
+                wait_bounded(&mut delay, &mut usb_dev, &mut serial, 1000, 50, || false);
+                radio_start_tx(&mut spi, &mut cs, &packet);
+                wait_bounded(&mut delay, &mut usb_dev, &mut serial, 2000, 10, || {
+                    read_register(&mut spi, &mut cs, REG_IRQ_FLAGS) & IRQ_TX_DONE != 0
+                });
+                radio_tx_finish(&mut spi, &mut cs); // radio naps between windows
 
-            if DEBUG_USB {
-                if let Some(ser) = serial.as_mut() {
-                    print_u16(ser, b"TX2 seq=", sequence);
+                if DEBUG_USB {
+                    if let Some(ser) = serial.as_mut() {
+                        print_u16(ser, b"TX2 seq=", sequence);
+                    }
                 }
             }
             sequence = sequence.wrapping_add(1);
