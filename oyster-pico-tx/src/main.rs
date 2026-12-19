@@ -288,6 +288,14 @@ fn main() -> ! {
     rst.set_high().unwrap();
     delay.delay_ms(10);
     radio_init_tx(&mut spi, &mut cs);
+    // Read the modem config back so the bytes on the chip are visible on a USB
+    // build; the field build has no serial, so this is inert there.
+    if let Some(ser) = serial.as_mut() {
+        let c2 = read_register(&mut spi, &mut cs, REG_MODEM_CONFIG2);
+        let c3 = read_register(&mut spi, &mut cs, REG_MODEM_CONFIG3);
+        print_hex32(ser, b"MODEM_CONFIG2=", c2 as u32);
+        print_hex32(ser, b"MODEM_CONFIG3=", c3 as u32);
+    }
 
     let mut sequence: u16 = 0;
     let mut window = Window::new();
