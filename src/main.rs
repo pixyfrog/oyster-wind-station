@@ -36,7 +36,11 @@ async fn main() {
     if source == "serial" {
         // Serial fallback: the SPI radio is never opened, so a Pi without
         // /dev/spidev1.0 still runs and reads the port.
-        let dev = std::env::var("RX_SERIAL").unwrap_or_else(|_| "/dev/ttyACM0".to_string());
+        // The durable form: /dev/ttyACMx can renumber across reboots and replugs,
+        // but /dev/serial/by-id/... is stable for this T-Beam's USB-serial bridge.
+        let dev = std::env::var("RX_SERIAL").unwrap_or_else(|_| {
+            "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C49133995-if00".to_string()
+        });
         let dev = dev.trim().to_string();
         println!("RX source: serial on {}", dev);
         std::thread::spawn(move || start_serial_rx_task(state_for_rx, cloud_for_rx, dev));
