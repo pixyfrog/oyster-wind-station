@@ -46,6 +46,10 @@ float lastWind = 0, lastBatt = 0, lastRssi = 0, lastSnr = 0;
 uint8_t  lastVersion = 0;              // 1 or 2: which format this packet used
 float    lastGust = 0, lastLull = 0;   // v2 only - meaningless until lastVersion == 2
 uint16_t lastWindowS = 0;              // v2 only: reporting window, in seconds
+uint8_t  lastNodeId = 0;               // v2 byte 2
+uint8_t  lastFlags = 0;                // v2 byte 3 (the four flag bits)
+uint16_t lastNSub = 0;                 // v2 byte 16
+uint16_t lastAvg10 = 0, lastGust10 = 0, lastLull10 = 0;  // tenths of m/s, as on the wire
 unsigned long lastRxMs = 0;
 uint32_t rxCount = 0;
 
@@ -68,17 +72,25 @@ bool parsePacket(const uint8_t* b, size_t len) {
   if (crc8_sum(b, crcAt) != b[crcAt]) return false;
 
   if (len == 9) {                                 // ---- v1 ----
+    lastNodeId  = b[1];
     lastSeq     = (b[6] << 8) | b[7];
-    lastWind    = ((b[2] << 8) | b[3]) / 10.0;    // the mean
+    lastAvg10   = (b[2] << 8) | b[3];             // the mean, in tenths of m/s
+    lastWind    = lastAvg10 / 10.0;
     lastBatt    = (b[4] << 8) | b[5];
     lastVersion = 1;
   } else {                                        // ---- v2 ----
-    lastSeq     = (b[12] << 8) | b[13];
-    lastWind    = ((b[4] << 8) | b[5]) / 10.0;    // avg - same 0.1 m/s scale
-    lastGust    = ((b[6] << 8) | b[7]) / 10.0;
-    lastLull    = ((b[8] << 8) | b[9]) / 10.0;
+    lastNodeId  = b[2];
+    lastFlags   = b[3];
+    lastAvg10   = (b[4] << 8) | b[5];
+    lastGust10  = (b[6] << 8) | b[7];
+    lastLull10  = (b[8] << 8) | b[9];
     lastBatt    = (b[10] << 8) | b[11];
+    lastSeq     = (b[12] << 8) | b[13];
     lastWindowS = (b[14] << 8) | b[15];
+    lastNSub    = b[16];
+    lastWind    = lastAvg10 / 10.0;               // avg - same 0.1 m/s scale
+    lastGust    = lastGust10 / 10.0;
+    lastLull    = lastLull10 / 10.0;
     lastVersion = 2;
   }
   return true;
@@ -193,8 +205,49 @@ void loop() {
       logFile.println(line);
       logFile.flush();          // survive sudden power-off
       Serial.println(line);     // USB backup / live monitoring
+
+      if (lastVersion == 2) {
+        // Wider telemetry line for the serial fallback path. One line, comma
+        // separated:
+        //   TEL,node,seq,avg10,gust10,lull10,window_s,n_sub,flags,batt_mv,rssi,snr,utc,lat,lon,sats
+        // Wind values are the raw tenths of m/s from the packet, so the Pi maps
+        // them straight into a row without rounding. GPS fields are empty until
+        // there is a fix.
+        char gts[12] = "";
+        if (gps.time.isValid()) {
+          snprintf(gts, sizeof(gts), "%02d:%02d:%02d",
+                   gps.time.hour(), gps.time.minute(), gps.time.second());
+        }
+        char gpsPart[64];
+        if (gps.location.isValid()) {
+          snprintf(gpsPart, sizeof(gpsPart), ",%s,%.5f,%.5f,%lu", gts,
+                   gps.location.lat(), gps.location.lng(),
+                   (unsigned long)gps.satellites.value());
+        } else {
+          snprintf(gpsPart, sizeof(gpsPart), ",%s,,,", gts);
+        }
+        char tel[160];
+        snprintf(tel, sizeof(tel),
+                 "TEL,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.1f,%.1f%s",
+                 (unsigned)lastNodeId, (unsigned)lastSeq, (unsigned)lastAvg10,
+                 (unsigned)lastGust10, (unsigned)lastLull10, (unsigned)lastWindowS,
+                 (unsigned)lastNSub, (unsigned)lastFlags, (unsigned)lastBatt,
+                 lastRssi, lastSnr, gpsPart);
+        Serial.println(tel);
+      }
     }
     radio.startReceive();       // re-arm for the next packet
+  }
+
+  // Alive line every 60 s, whether or not a packet arrived, so the Pi can tell a
+  // dead serial link from a silent transmitter. Prints even with no reception.
+  static unsigned long lastAliveMs = 0;
+  if (millis() - lastAliveMs >= 60000) {
+    lastAliveMs = millis();
+    Serial.print("ALIVE,");
+    Serial.print(millis() / 1000);
+    Serial.print(",");
+    Serial.println(rxCount);
   }
 
   updateDisplay();
