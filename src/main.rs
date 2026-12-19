@@ -4,8 +4,10 @@ mod rfm95w;
 
 
 use axum::{routing::get, Router, extract::State};
-use std::time::Duration;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Clone)]
 struct AppState {
@@ -14,23 +16,38 @@ struct AppState {
 
 #[tokio::main]
 async fn main() {
-    match rfm95w::get_version() {
-        Ok(v) => println!("Radio version: 0x{:2X}", v),
-        Err(e) => println!("Radio error: {:?}", e),
-    }
+    // Which input path to use, chosen at startup from the environment so a
+    // change in the field is a file edit and a restart, not a rebuild on a slow
+    // Pi. RX_SOURCE is "radio" (default) or "serial"; RX_SERIAL is the device.
+    let source = std::env::var("RX_SOURCE").unwrap_or_else(|_| "radio".to_string());
+    let source = source.trim().to_lowercase();
 
     let state = AppState {
         packet: Arc::new(Mutex::new(None)),
     };
-    
+
     let cloud = cloud::Cloud::start_from_env();
     if let Some(c) = &cloud {
         cloud::spawn_forwarders(c.clone());
     }
 
-    let state_for_radio = state.clone();
-    let cloud_for_radio = cloud.clone();
-    std::thread::spawn(move || start_radio_rx_task(state_for_radio, cloud_for_radio));
+    let state_for_rx = state.clone();
+    let cloud_for_rx = cloud.clone();
+    if source == "serial" {
+        // Serial fallback: the SPI radio is never opened, so a Pi without
+        // /dev/spidev1.0 still runs and reads the port.
+        let dev = std::env::var("RX_SERIAL").unwrap_or_else(|_| "/dev/ttyACM0".to_string());
+        let dev = dev.trim().to_string();
+        println!("RX source: serial on {}", dev);
+        std::thread::spawn(move || start_serial_rx_task(state_for_rx, cloud_for_rx, dev));
+    } else {
+        println!("RX source: radio (SPI)");
+        match rfm95w::get_version() {
+            Ok(v) => println!("Radio version: 0x{:2X}", v),
+            Err(e) => println!("Radio error: {:?}", e),
+        }
+        std::thread::spawn(move || start_radio_rx_task(state_for_rx, cloud_for_rx));
+    }
 
     let app = Router::new()
         .route("/", get(handler))
@@ -99,6 +116,110 @@ fn start_radio_rx_task(state: AppState, cloud: Option<Arc<cloud::Cloud>>) {
 }   
 
 
+
+// ---- serial fallback path ----
+// The T-Beam streams two kinds of line over USB serial, mixed with its own boot
+// messages, dump markers and CSV log lines. Only TEL and ALIVE lines matter; the
+// rest are skipped rather than treated as errors.
+
+fn start_serial_rx_task(state: AppState, cloud: Option<Arc<cloud::Cloud>>, dev: String) {
+    // Open the device as a plain file. O_NOCTTY keeps it from becoming the
+    // service's controlling terminal. The port is put into 115200 raw by the
+    // systemd unit's ExecStartPre `stty` (see deploy/oyster-rx.service).
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400) // O_NOCTTY
+        .open(&dev)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            println!("Serial open error ({}): {}", dev, e);
+            return;
+        }
+    };
+    println!("Serial RX task started on {}", dev);
+
+    let reader = BufReader::new(file);
+    for line in reader.lines() {
+        match line {
+            Ok(l) => handle_serial_line(&l, &state, cloud.as_ref()),
+            Err(e) => {
+                println!("Serial read error: {}", e);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+    println!("Serial RX task ended (port closed)");
+}
+
+fn handle_serial_line(raw: &str, state: &AppState, cloud: Option<&Arc<cloud::Cloud>>) {
+    let line = raw.trim_end(); // strip \r and trailing spaces
+    if line.starts_with("TEL,") {
+        match parse_telemetry(line) {
+            Some((p, rssi, snr)) => {
+                println!(
+                    "TEL seq {}: avg {:.1}, gust {:.1}, lull {:.1}, rssi {} snr {}",
+                    p.sequence,
+                    p.wind_avg as f32 / 10.0,
+                    p.wind_gust as f32 / 10.0,
+                    p.wind_lull as f32 / 10.0,
+                    rssi,
+                    snr
+                );
+                if let Some(c) = cloud {
+                    c.enqueue(&p, rssi, snr);
+                }
+                let mut shared = state.packet.lock().unwrap();
+                *shared = Some(p);
+            }
+            None => println!("TEL line ignored (unparseable): {}", line),
+        }
+    } else if line.starts_with("ALIVE,") {
+        // The link is up. Only this separates "serial link dead" from "radio
+        // hears nothing" in the heartbeat.
+        if let Some(c) = cloud {
+            c.mark_alive();
+        }
+    }
+    // Anything else (boot banner, dump markers, CSV log lines) is ignored.
+}
+
+// TEL,node,seq,avg10,gust10,lull10,window_s,n_sub,flags,batt_mv,rssi,snr,utc,lat,lon,sats
+// Wind values are tenths of m/s, exactly the row's units. The trailing GPS
+// fields are ignored: the row has no GPS columns. A missing field makes the line
+// fail to parse and be skipped, rather than becoming a row of invented zeros.
+fn parse_telemetry(line: &str) -> Option<(packet::WindPacketV2, i32, i32)> {
+    let mut it = line.split(',');
+    if it.next() != Some("TEL") {
+        return None;
+    }
+    let node_id = it.next()?.parse::<u8>().ok()?;
+    let sequence = it.next()?.parse::<u16>().ok()?;
+    let wind_avg = it.next()?.parse::<u16>().ok()?;
+    let wind_gust = it.next()?.parse::<u16>().ok()?;
+    let wind_lull = it.next()?.parse::<u16>().ok()?;
+    let window_s = it.next()?.parse::<u16>().ok()?;
+    let n_sub = it.next()?.parse::<u8>().ok()?;
+    let flags = it.next()?.parse::<u8>().ok()?;
+    let battery_mv = it.next()?.parse::<u16>().ok()?;
+    let rssi = it.next()?.parse::<f32>().ok()? as i32;
+    let snr = it.next()?.parse::<f32>().ok()? as i32;
+    Some((
+        packet::WindPacketV2 {
+            node_id,
+            wind_avg,
+            wind_gust,
+            wind_lull,
+            battery_mv,
+            sequence,
+            window_s,
+            n_sub,
+            flags,
+        },
+        rssi,
+        snr,
+    ))
+}
 
 async fn handler(State(state): State<AppState>) -> String {
     let packet = state.packet.lock().unwrap();

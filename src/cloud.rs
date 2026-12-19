@@ -41,6 +41,10 @@ struct Stats {
     // emitter's redundant second copy can be dropped here (see `is_redundant`).
     last_seq: Option<u16>,
     last_seq_at: Option<Instant>,
+    // When the last serial "alive" line arrived. Only the serial path produces
+    // these, so it is None in radio mode. It separates "the serial link is dead"
+    // from "the radio hears nothing" in the heartbeat.
+    last_alive_at: Option<Instant>,
 }
 
 pub struct Cloud {
@@ -134,6 +138,7 @@ impl Cloud {
                 packets_since_last: 0,
                 last_seq: None,
                 last_seq_at: None,
+                last_alive_at: None,
             }),
         }))
     }
@@ -179,6 +184,14 @@ impl Cloud {
         s.last_rssi = Some(rssi);
         s.last_snr = Some(snr);
         s.packets_since_last += 1;
+    }
+
+    /// Record that the serial "alive" line arrived, so the heartbeat can tell a
+    /// dead serial link from a silent transmitter. Radio mode never calls this,
+    /// so `link_age_s` stays null there.
+    pub fn mark_alive(&self) {
+        let mut s = self.stats.lock().unwrap();
+        s.last_alive_at = Some(Instant::now());
     }
 }
 
@@ -286,17 +299,18 @@ impl Cloud {
 
     fn post_heartbeat(&self) {
         let received_at = utc_now_iso8601();
-        let (age, rssi, snr, sent) = {
+        let (age, rssi, snr, sent, link_age) = {
             let s = self.stats.lock().unwrap();
             (
                 s.last_packet_at.map(|t| t.elapsed().as_secs()),
                 s.last_rssi,
                 s.last_snr,
                 s.packets_since_last,
+                s.last_alive_at.map(|t| t.elapsed().as_secs()),
             )
         };
         let uptime = self.started.elapsed().as_secs();
-        let body = heartbeat_json(&received_at, age, sent, rssi, snr, uptime);
+        let body = heartbeat_json(&received_at, age, sent, rssi, snr, link_age, uptime);
 
         match self.post(&format!("{}/heartbeat", BASE_URL), &body) {
             Ok(r) if r.status == 200 => {
@@ -431,14 +445,16 @@ fn heartbeat_json(
     packets_since_last: u64,
     last_rssi: Option<i32>,
     last_snr: Option<i32>,
+    link_age_s: Option<u64>,
     uptime_s: u64,
 ) -> String {
     let age = json_opt(last_packet_age_s.map(|v| v as i64));
     let rssi = json_opt(last_rssi.map(|v| v as i64));
     let snr = json_opt(last_snr.map(|v| v as i64));
+    let link = json_opt(link_age_s.map(|v| v as i64));
     format!(
-        "{{\"received_at\":\"{}\",\"last_packet_age_s\":{},\"packets_since_last\":{},\"last_rssi\":{},\"last_snr\":{},\"uptime_s\":{}}}",
-        received_at, age, packets_since_last, rssi, snr, uptime_s
+        "{{\"received_at\":\"{}\",\"last_packet_age_s\":{},\"packets_since_last\":{},\"last_rssi\":{},\"last_snr\":{},\"link_age_s\":{},\"uptime_s\":{}}}",
+        received_at, age, packets_since_last, rssi, snr, link, uptime_s
     )
 }
 

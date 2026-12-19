@@ -7,6 +7,11 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/root/oyster-wind-station
 EnvironmentFile=/etc/oyster-rx.env
+# Put the serial fallback port into 115200 raw before the program opens it, so
+# no Rust dependency is needed to configure a tty. The leading `-` lets this fail
+# (and be ignored) in radio mode, where there is no serial device. RX_SERIAL is
+# read from /etc/oyster-rx.env, the same file the receiver reads.
+ExecStartPre=-/bin/stty -F ${RX_SERIAL} 115200 raw -echo
 ExecStart=/root/oyster-wind-station/target/release/lora_receiver
 Restart=always
 RestartSec=5
