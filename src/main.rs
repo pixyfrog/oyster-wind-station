@@ -26,7 +26,25 @@ async fn main() {
         packet: Arc::new(Mutex::new(None)),
     };
 
-    let cloud = cloud::Cloud::start_from_env();
+    // K_OVERRIDE rescales the emitter's wire speeds without reflashing it. It
+    // defaults to the emitter's own K, so the default is a no-op; a non-zero
+    // override divides out the emitter's K first (see packet::scale_tenths).
+    // Logged at startup so the effective value is visible without reading the file.
+    let k_override: u32 = std::env::var("K_OVERRIDE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|k| *k > 0)
+        .unwrap_or(packet::EMITTER_K);
+    println!(
+        "K_OVERRIDE = {} (emitter K = {}), scale = {}/{}, calib_tag = k{}",
+        k_override,
+        packet::EMITTER_K,
+        k_override,
+        packet::EMITTER_K,
+        k_override
+    );
+
+    let cloud = cloud::Cloud::start_from_env(k_override);
     if let Some(c) = &cloud {
         cloud::spawn_forwarders(c.clone());
     }

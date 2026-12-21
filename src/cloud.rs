@@ -54,6 +54,7 @@ pub struct Cloud {
     response_path: PathBuf,
     started: Instant,
     calib_tag: String,
+    k_override: u32,
     file_lock: Mutex<()>,
     http_lock: Mutex<()>,
     stats: Mutex<Stats>,
@@ -69,7 +70,7 @@ impl Cloud {
     /// Build the forwarder from the environment. Returns `None` (and logs why)
     /// if the token is missing or the working directories cannot be prepared;
     /// the receiver keeps running locally in that case.
-    pub fn start_from_env() -> Option<Arc<Cloud>> {
+    pub fn start_from_env(k_override: u32) -> Option<Arc<Cloud>> {
         let token = match std::env::var("INGEST_TOKEN") {
             Ok(t) if !t.trim().is_empty() => t,
             _ => {
@@ -81,13 +82,9 @@ impl Cloud {
         // Which K produced the wind speeds in these rows. It rides in every
         // spooled row because `wind_avg` arrives already scaled by the emitter,
         // so once K changes the archive holds two scales and nothing else records
-        // it. Bump CALIB_TAG in /etc/oyster-rx.env when the emitter is reflashed.
-        // Unset stays "unknown" rather than guessing, so a mislabel is visible.
-        let calib_tag = std::env::var("CALIB_TAG")
-            .ok()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "unknown".to_string());
+        // it. Derived from the K actually applied (K_OVERRIDE): k55 by default,
+        // k66 when overridden — never set it by hand.
+        let calib_tag = format!("k{}", k_override);
         println!("CLOUD: calib_tag = {}", calib_tag);
 
         if let Err(e) = ensure_dir(SPOOL_DIR, 0o700).and_then(|_| ensure_dir(RUN_DIR, 0o700)) {
@@ -129,6 +126,7 @@ impl Cloud {
             response_path: PathBuf::from(RESPONSE_PATH),
             started: Instant::now(),
             calib_tag,
+            k_override,
             file_lock: Mutex::new(()),
             http_lock: Mutex::new(()),
             stats: Mutex::new(Stats {
@@ -165,7 +163,7 @@ impl Cloud {
 
         let received_at = utc_now_iso8601();
         let received_ts = utc_now_epoch();
-        let line = row_json(p, rssi, snr, &received_at, received_ts, &self.calib_tag);
+        let line = row_json(p, rssi, snr, &received_at, received_ts, &self.calib_tag, self.k_override);
 
         {
             let _guard = self.file_lock.lock().unwrap();
@@ -419,10 +417,18 @@ fn row_json(
     received_at: &str,
     received_ts: i64,
     calib_tag: &str,
+    k_override: u32,
 ) -> String {
+    // The scaled values are what the archive treats as the wind; the raw values
+    // are exactly what the wire carried (the emitter's K), kept beside them so a
+    // later recalibration can be exact. The QC flag reads the measured signature,
+    // before any rescaling.
+    let avg = crate::packet::scale_tenths(p.wind_avg, k_override);
+    let gust = crate::packet::scale_tenths(p.wind_gust, k_override);
+    let lull = crate::packet::scale_tenths(p.wind_lull, k_override);
     let qc_gust_suspect = crate::packet::gust_suspect(p.wind_avg, p.wind_gust, p.wind_lull);
     format!(
-        "{{\"node_id\":{},\"seq\":{},\"received_ts\":{},\"received_at\":\"{}\",\"calib_tag\":\"{}\",\"window_s\":{},\"n_sub\":{},\"wind_avg\":{},\"wind_gust\":{},\"wind_lull\":{},\"qc_gust_suspect\":{},\"batt_mv\":{},\"flags\":{},\"rssi\":{},\"snr\":{}}}",
+        "{{\"node_id\":{},\"seq\":{},\"received_ts\":{},\"received_at\":\"{}\",\"calib_tag\":\"{}\",\"window_s\":{},\"n_sub\":{},\"wind_avg\":{},\"wind_gust\":{},\"wind_lull\":{},\"wind_avg_raw\":{},\"wind_gust_raw\":{},\"wind_lull_raw\":{},\"qc_gust_suspect\":{},\"batt_mv\":{},\"flags\":{},\"rssi\":{},\"snr\":{}}}",
         p.node_id,
         p.sequence,
         received_ts,
@@ -430,6 +436,9 @@ fn row_json(
         calib_tag,
         p.window_s,
         p.n_sub,
+        avg,
+        gust,
+        lull,
         p.wind_avg,
         p.wind_gust,
         p.wind_lull,

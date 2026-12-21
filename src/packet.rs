@@ -28,6 +28,22 @@ pub fn gust_suspect(wind_avg: u16, wind_gust: u16, wind_lull: u16) -> bool {
     lull < LULL_MAX * 10.0 && gust > GUST_FACTOR_MAX * avg
 }
 
+// ---- calibration override (K) ----
+
+/// The emitter's pulse constant: tenths of a centimetre of wind run per pulse.
+/// MUST match `K_TENTHS_CM_PER_PULSE` in the emitter firmware
+/// (`oyster-pico-tx/src/main.rs`), currently 55. The receiver rescales the wire
+/// values by `K_OVERRIDE / EMITTER_K`, so the default (K_OVERRIDE = 55) is a
+/// no-op and the archive keeps a known scale in `calib_tag`.
+pub const EMITTER_K: u32 = 55;
+
+/// Rescale a wire value — tenths of m/s as the emitter's K produced them — to a
+/// different K. Integer arithmetic on the tenths the wire carries: multiply
+/// before dividing, so the ratio survives without an early truncation.
+pub fn scale_tenths(raw: u16, k_override: u32) -> u16 {
+    ((raw as u32 * k_override) / EMITTER_K) as u16
+}
+
 pub fn crc8(data: &[u8]) -> u8 {
     let mut crc: u8 = 0;
     for byte in data {
@@ -141,5 +157,19 @@ mod tests {
         assert!(!gust_suspect(10, 90, 5));
         // Dead calm lull but no gust: a real lull, kept.
         assert!(!gust_suspect(30, 60, 0));
+    }
+
+    #[test]
+    fn scale_tenths_is_identity_at_the_emitter_k_and_scales_otherwise() {
+        // Default: K_OVERRIDE == EMITTER_K, so every value is unchanged.
+        assert_eq!(scale_tenths(10, EMITTER_K), 10);
+        assert_eq!(scale_tenths(65535, EMITTER_K), 65535);
+        // 0.1 m/s scale: 10 * 66 / 55 = 12 exactly.
+        assert_eq!(scale_tenths(10, 66), 12);
+        // 10 * 77 / 55 = 14 exactly, and zero stays zero.
+        assert_eq!(scale_tenths(10, 77), 14);
+        assert_eq!(scale_tenths(0, 66), 0);
+        // 13 * 66 / 55 = 15.6 -> 15: integer division truncates, no rounding up.
+        assert_eq!(scale_tenths(13, 66), 15);
     }
 }
