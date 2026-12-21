@@ -1,3 +1,33 @@
+// ---- wind quality control (QC) ----
+//
+// The anemometer's pulse line chatters when the rotor stalls near the sensor's
+// switching point, only in very light wind. The chatter is counted as pulses, so
+// it inflates the gust (many times the average) and the average slightly, while
+// the lull sits at or near zero and `no_pulse` stays clear. Flag only: never
+// correct a measured value and never invent a derived one.
+
+/// A lull below this is "dead calm" for the chatter signature, in m/s.
+/// 0.5 m/s is 0.97 kn, so it matches "lull below 1 knot".
+pub const LULL_MAX: f32 = 0.5;
+
+/// A gust above this multiple of the average is suspect.
+pub const GUST_FACTOR_MAX: f32 = 4.0;
+
+/// True when a window matches the gust-chatter signature: the lull is below
+/// `LULL_MAX` and the gust exceeds `GUST_FACTOR_MAX` times the average. Values
+/// are the wire's tenths of m/s, compared on that scale so no rounding is added.
+/// At a zero average the ratio is undefined, so a non-zero gust is flagged
+/// instead (a genuine calm window has a zero gust and stays clear).
+pub fn gust_suspect(wind_avg: u16, wind_gust: u16, wind_lull: u16) -> bool {
+    let avg = wind_avg as f32;
+    let gust = wind_gust as f32;
+    let lull = wind_lull as f32;
+    if avg == 0.0 {
+        return gust > 0.0;
+    }
+    lull < LULL_MAX * 10.0 && gust > GUST_FACTOR_MAX * avg
+}
+
 pub fn crc8(data: &[u8]) -> u8 {
     let mut crc: u8 = 0;
     for byte in data {
@@ -86,5 +116,30 @@ mod tests {
         assert_eq!(p.window_s, 600);
         assert_eq!(p.n_sub, 200);
         assert_eq!(p.flags, 0x05);
-}
+    }
+
+    #[test]
+    fn gust_suspect_matches_the_chatter_signature() {
+        // The three archive examples: lull 0.0, gust many times the average.
+        assert!(gust_suspect(10, 124, 0)); // seq 18:  avg 1.0, gust 12.4, lull 0.0
+        assert!(gust_suspect(13, 141, 0)); // seq 181: avg 1.3, gust 14.1, lull 0.0
+        assert!(gust_suspect(11, 108, 0)); // seq 187: avg 1.1, gust 10.8, lull 0.0
+        // A genuine calm window (seq 15: 0 / 0 / 0) must stay clear.
+        assert!(!gust_suspect(0, 0, 0));
+        // Zero average with a non-zero gust is flagged: the ratio is undefined.
+        assert!(gust_suspect(0, 16, 0));
+        // A big gust in real wind: the lull is above LULL_MAX, so not flagged.
+        assert!(!gust_suspect(20, 100, 6));
+        // The bound is strict: exactly GUST_FACTOR_MAX is not "greater than".
+        assert!(!gust_suspect(10, 40, 0));
+        assert!(gust_suspect(10, 41, 0));
+    }
+
+    #[test]
+    fn gust_suspect_needs_both_conditions() {
+        // Strong factor but a lull at/above LULL_MAX: real gusty wind, kept.
+        assert!(!gust_suspect(10, 90, 5));
+        // Dead calm lull but no gust: a real lull, kept.
+        assert!(!gust_suspect(30, 60, 0));
+    }
 }

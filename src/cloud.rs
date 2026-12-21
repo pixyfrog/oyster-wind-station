@@ -420,8 +420,9 @@ fn row_json(
     received_ts: i64,
     calib_tag: &str,
 ) -> String {
+    let qc_gust_suspect = crate::packet::gust_suspect(p.wind_avg, p.wind_gust, p.wind_lull);
     format!(
-        "{{\"node_id\":{},\"seq\":{},\"received_ts\":{},\"received_at\":\"{}\",\"calib_tag\":\"{}\",\"window_s\":{},\"n_sub\":{},\"wind_avg\":{},\"wind_gust\":{},\"wind_lull\":{},\"batt_mv\":{},\"flags\":{},\"rssi\":{},\"snr\":{}}}",
+        "{{\"node_id\":{},\"seq\":{},\"received_ts\":{},\"received_at\":\"{}\",\"calib_tag\":\"{}\",\"window_s\":{},\"n_sub\":{},\"wind_avg\":{},\"wind_gust\":{},\"wind_lull\":{},\"qc_gust_suspect\":{},\"batt_mv\":{},\"flags\":{},\"rssi\":{},\"snr\":{}}}",
         p.node_id,
         p.sequence,
         received_ts,
@@ -432,6 +433,7 @@ fn row_json(
         p.wind_avg,
         p.wind_gust,
         p.wind_lull,
+        qc_gust_suspect,
         p.battery_mv,
         p.flags,
         rssi,

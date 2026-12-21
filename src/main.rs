@@ -228,8 +228,11 @@ fn parse_telemetry(line: &str) -> Option<(packet::WindPacketV2, i32, i32)> {
 async fn handler(State(state): State<AppState>) -> String {
     let packet = state.packet.lock().unwrap();
     match *packet {
-        Some(ref p) => format!(
-            "Node: {}, Wind: {:.1} m/s ({:.1} kn) — gust {:.1}, lull {:.1}, window {} s / {} samples, Battery: {} mV, Seq: {}, Flags: sensor_ok={}, batt_low={}, window_truncated={}",
+        Some(ref p) => {
+            let qc_gust_suspect =
+                packet::gust_suspect(p.wind_avg, p.wind_gust, p.wind_lull);
+            format!(
+            "Node: {}, Wind: {:.1} m/s ({:.1} kn) — gust {:.1}, lull {:.1}, window {} s / {} samples, Battery: {} mV, Seq: {}, qc_gust_suspect={}, Flags: sensor_ok={}, batt_low={}, window_truncated={}",
             p.node_id,
             (p.wind_avg as f32) / 10.0,
             (p.wind_avg as f32) / 10.0 * 1.94384,
@@ -239,10 +242,12 @@ async fn handler(State(state): State<AppState>) -> String {
             p.n_sub,
             p.battery_mv,
             p.sequence,
+            qc_gust_suspect,
             p.flags & 0x01 != 0,
             p.flags & 0x02 != 0,
             p.flags & 0x04 != 0,
-        ),
+        )
+        }
         None => "Station Starting up".to_string(),
     }
 }
