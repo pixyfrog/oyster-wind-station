@@ -7,7 +7,15 @@ use axum::{routing::get, Router, extract::State};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+// Radio watchdog timings (see start_radio_rx_task). The SX127x can stop
+// receiving silently, so the receiver re-arms itself rather than needing a
+// manual restart. The mode check is frequent enough to catch a chip that has
+// left RX; the no-packet backstop is the fallback, tolerating a couple of
+// missed ~600 s windows before acting.
+const MODE_CHECK_EVERY: Duration = Duration::from_secs(30);
+const NO_PACKET_REARM: Duration = Duration::from_secs(1500);
 
 #[derive(Clone)]
 struct AppState {
@@ -86,9 +94,47 @@ fn start_radio_rx_task(state: AppState, cloud: Option<Arc<cloud::Cloud>>) {
         Ok(mut radio) => {
             println!("Radio RX task started");
 
+            // Watchdog state. The RFM95W can stop receiving silently — most often
+            // it has left RX (a supply glitch resets it to SLEEP) yet still answers
+            // SPI, so nothing reaches the logs and the process keeps heartbeating
+            // while the station looks online but deaf. Two checks recover it:
+            // confirm RX-continuous mode every MODE_CHECK_EVERY, and re-arm as a
+            // backstop if no packet arrives for NO_PACKET_REARM. RESET is tied to
+            // 3.3 V on this rig, so recovery is a soft SPI re-init.
+            let mut last_packet = Instant::now();
+            let mut last_mode_check = Instant::now();
+
             loop {
+                if last_mode_check.elapsed() >= MODE_CHECK_EVERY {
+                    last_mode_check = Instant::now();
+                    match radio.is_rx_continuous() {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            println!(
+                                "Radio watchdog: not in RX-continuous mode — re-arming"
+                            );
+                            match radio.rearm() {
+                                Ok(()) => last_packet = Instant::now(),
+                                Err(e) => println!("Radio re-arm failed: {:?}", e),
+                            }
+                        }
+                        Err(e) => println!("Radio watchdog: OP_MODE read error: {:?}", e),
+                    }
+                }
+                if last_packet.elapsed() >= NO_PACKET_REARM {
+                    println!(
+                        "Radio watchdog: no packet for {} s — re-arming",
+                        last_packet.elapsed().as_secs()
+                    );
+                    match radio.rearm() {
+                        Ok(()) => last_packet = Instant::now(),
+                        Err(e) => println!("Radio re-arm failed: {:?}", e),
+                    }
+                }
+
                 match radio.poll_receive(Duration::from_millis(1000)) {
                     Ok(Some(bytes)) => {
+                        last_packet = Instant::now();
                         println!("RX {} bytes: {:02X?}", bytes.len(), bytes);
 
                         match bytes.len() {

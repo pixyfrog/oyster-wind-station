@@ -29,6 +29,13 @@ pub const IRQ_VALID_HEADER: u8 = 0x10;
 pub const REG_VERSION: u8 = 0x42;
 pub const EXPECTED_VERSION: u8 = 0x12;
 
+/// True when an OP_MODE byte means LoRa mode in continuous RX. Bit 7 selects
+/// LoRa vs FSK, bits 2..0 are the mode (5 = RX continuous), and bit 3
+/// (low-frequency mode) stays clear at 868 MHz.
+pub fn op_mode_is_rx_continuous(op_mode: u8) -> bool {
+    op_mode & 0x87 == 0x85
+}
+
 #[derive(Debug)]
 pub enum RadioError {
     InvalidVersion,
@@ -148,6 +155,30 @@ impl Radio {
         Ok((v as i8) as i32 / 4)
     }
 
+    /// Read OP_MODE and report whether the chip is still in LoRa RX-continuous.
+    /// The SX127x can silently leave RX — a supply glitch resets it to SLEEP —
+    /// while still answering SPI, so nothing appears in the logs; this cheap
+    /// read-back is how the watchdog notices.
+    pub fn is_rx_continuous(&mut self) -> Result<bool, RadioError> {
+        Ok(op_mode_is_rx_continuous(self.read_register(REG_OP_MODE)?))
+    }
+
+    /// Re-initialise the radio over SPI: rewrite the whole 868 MHz RX config and
+    /// return to RX-continuous. This is the only recovery available while the
+    /// RFM95W RESET line is tied to 3.3 V (pin 17) rather than a GPIO; a true
+    /// hardware reset would need RESET moved to a spare GPIO. Logs the readback
+    /// as evidence, the same way startup does.
+    pub fn rearm(&mut self) -> Result<(), RadioError> {
+        self.init_lora_868_rx()?;
+        let mc2 = self.read_register(REG_MODEM_CONFIG2)?;
+        let mc3 = self.read_register(REG_MODEM_CONFIG3)?;
+        println!(
+            "Radio re-armed: REG_MODEM_CONFIG2=0x{:02X} REG_MODEM_CONFIG3=0x{:02X}",
+            mc2, mc3
+        );
+        Ok(())
+    }
+
     fn set_frequency_868(&mut self) -> Result<(), RadioError> {
         let freq_hz: u64 = 868_000_000;
         let frf = (freq_hz * 524_288) / 32_000_000;
@@ -213,6 +244,21 @@ pub fn get_version() -> Result<u8, RadioError> {
         Err(RadioError::InvalidVersion)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_mode_predicate_recognises_only_lora_rx_continuous() {
+        assert!(op_mode_is_rx_continuous(0x85)); // LoRa, RX continuous
+        assert!(!op_mode_is_rx_continuous(0x80)); // LoRa, sleep
+        assert!(!op_mode_is_rx_continuous(0x81)); // LoRa, standby
+        assert!(!op_mode_is_rx_continuous(0x83)); // LoRa, TX
+        assert!(!op_mode_is_rx_continuous(0x00)); // FSK, sleep (post-reset)
+        assert!(!op_mode_is_rx_continuous(0xFF));
+    }
 }
 
 
